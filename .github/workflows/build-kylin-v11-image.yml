@@ -1,0 +1,94 @@
+name: build-kylin-v11-image
+
+# 每次推送 main 分支自动构建混合架构（linux/amd64 + linux/arm64）镜像并推 GHCR。
+# 产物：ghcr.io/dovics/kylin-v11-image:v11-2503（manifest list）
+#       + ghcr.io/dovics/kylin-v11-image:v11-2503-x86_64 / -aarch64（单架构层）
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: build-kylin-v11-image-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE_NAME: ghcr.io/dovics/kylin-v11-image
+  IMAGE_TAG: v11-2503
+
+jobs:
+  build:
+    name: build (${{ matrix.arch }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU (binfmt for arm64 %post scriptlets)
+        if: matrix.arch == 'aarch64'
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build arch layer (and push on main push)
+        run: PUSH=1 ./build-kylin-v11-image.sh
+        env:
+          BASEARCH: ${{ matrix.arch }}
+
+      # 单架构层容器内自检（boot + 工具链 + 源 + repoquery/dnf download 闭环）
+      - name: Smoke test arch layer
+        run: |
+          set -Eeuo pipefail
+          IMG="${IMAGE_NAME}:${IMAGE_TAG}-${BASEARCH}"
+          echo "== boot =="
+          docker run --rm --platform "linux/${BASEARCH/x86_64/amd64}" "$IMG" \
+            bash -c 'uname -m && grep PRETTY_NAME /etc/os-release && rpm -q rpm dnf && ls /etc/yum.repos.d/'
+          echo "== dnf makecache (官方源可达) =="
+          docker run --rm --platform "linux/${BASEARCH/x86_64/amd64}" "$IMG" \
+            dnf -q makecache
+          echo "== repoquery 依赖闭包 =="
+          docker run --rm --platform "linux/${BASEARCH/x86_64/amd64}" "$IMG" \
+            dnf -q repoquery --requires --resolve curl | head -5
+          echo "== dnf download =="
+          docker run --rm --platform "linux/${BASEARCH/x86_64/amd64}" "$IMG" \
+            bash -c 'cd /tmp && dnf -q download curl >/dev/null && ls curl-*.rpm'
+          echo "== rpm-qa queryformat（RPM 基线采集格式）=="
+          docker run --rm --platform "linux/${BASEARCH/x86_64/amd64}" "$IMG" \
+            rpm -qa --qf '%{NAME}\t%{EPOCHNUM}:%{VERSION}-%{RELEASE}\t%{ARCH}\n' | head -3
+        env:
+          BASEARCH: ${{ matrix.arch }}
+
+  manifest:
+    name: merge manifest list
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create and push hybrid-arch manifest list
+        run: |
+          docker buildx imagetools create -t "${IMAGE_NAME}:${IMAGE_TAG}" \
+            "${IMAGE_NAME}:${IMAGE_TAG}-x86_64" \
+            "${IMAGE_NAME}:${IMAGE_TAG}-aarch64"
+
+      - name: Show result
+        run: docker buildx imagetools inspect "${IMAGE_NAME}:${IMAGE_TAG}"
