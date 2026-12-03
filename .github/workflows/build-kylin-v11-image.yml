@@ -49,26 +49,27 @@ jobs:
         env:
           BASEARCH: ${{ matrix.arch }}
 
-      # 单架构层容器内自检（boot + 工具链 + 源 + repoquery/dnf download 闭环）
+      # 单架构层容器内自检（boot + 工具链 + 源 + repoquery/dnf download 闭环）。
+      # 每条检查独立 docker run；不使用 pipefail+head 管道（head 会提前关管道
+      # 触发 SIGPIPE，把成功的检查误判为失败）
       - name: Smoke test arch layer
         run: |
-          set -Eeuo pipefail
           IMG="${IMAGE_NAME}:${IMAGE_TAG}-${BASEARCH}"
+          PLAT="linux/${BASEARCH/x86_64/amd64}"
           echo "== boot =="
-          docker run --rm --platform "linux/${BASEARCH/x86_64/amd64}" "$IMG" \
+          docker run --rm --platform "${PLAT}" "$IMG" \
             bash -c 'uname -m && grep PRETTY_NAME /etc/os-release && rpm -q rpm dnf && ls /etc/yum.repos.d/'
           echo "== dnf makecache (官方源可达) =="
-          docker run --rm --platform "linux/${BASEARCH/x86_64/amd64}" "$IMG" \
-            dnf -q makecache
-          echo "== repoquery 依赖闭包 =="
-          docker run --rm --platform "linux/${BASEARCH/x86_64/amd64}" "$IMG" \
-            dnf -q repoquery --requires --resolve curl | head -5
+          docker run --rm --platform "${PLAT}" "$IMG" dnf -q makecache
+          echo "== repoquery 依赖闭包（输出闭包包数）=="
+          docker run --rm --platform "${PLAT}" "$IMG" \
+            bash -c 'dnf -q repoquery --requires --resolve curl | wc -l'
           echo "== dnf download =="
-          docker run --rm --platform "linux/${BASEARCH/x86_64/amd64}" "$IMG" \
-            bash -c 'cd /tmp && dnf -q download curl >/dev/null && ls curl-*.rpm'
-          echo "== rpm-qa queryformat（RPM 基线采集格式）=="
-          docker run --rm --platform "linux/${BASEARCH/x86_64/amd64}" "$IMG" \
-            rpm -qa --qf '%{NAME}\t%{EPOCHNUM}:%{VERSION}-%{RELEASE}\t%{ARCH}\n' | head -3
+          docker run --rm --platform "${PLAT}" "$IMG" \
+            bash -c 'cd /tmp && dnf -q download curl >/dev/null && ls curl-*.rpm >/dev/null'
+          echo "== rpm-qa queryformat（RPM 基线采集格式，输出行数）=="
+          docker run --rm --platform "${PLAT}" "$IMG" \
+            bash -c 'rpm -qa --qf "%{NAME}\t%{EPOCHNUM}:%{VERSION}-%{RELEASE}\t%{ARCH}\n" | wc -l'
         env:
           BASEARCH: ${{ matrix.arch }}
 
